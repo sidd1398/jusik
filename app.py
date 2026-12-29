@@ -1,11 +1,12 @@
 """두 분석 통합 문서의 차트와 시세표. 실행 명령은 streamlit run app.py"""
 import json
 import re
+import xml.etree.ElementTree as ET
+from zipfile import BadZipFile, ZipFile
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
-import streamlit.components.v1 as components
 
 
 ROOT = Path(__file__).resolve().parent
@@ -20,10 +21,88 @@ OVERLAYS = MA + ["BB 상한", "BB 하한"]
 ALL = "전체 열"
 
 
+def read_xlsx_values(path, sheet):
+    """외부 엑셀 엔진이 없는 환경에서 기존 통합 문서의 저장값만 읽는다."""
+    import posixpath
+    from functools import lru_cache
+
+    ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    rid = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+    row_tag, cell_tag, value_tag = ns + "row", ns + "c", ns + "v"
+    inline_tag, text_tag = ns + "is", ns + "t"
+
+    @lru_cache(maxsize=256)
+    def number(letters):
+        col = 0
+        for ch in letters:
+            col = 26 * col + ord(ch) - 64
+        if not 1 <= col <= 16384:
+            raise ValueError("엑셀 열 주소가 유효하지 않습니다.")
+        return col - 1
+
+    def text(node):
+        return "".join(t.text or "" for t in node.iter(text_tag))
+
+    with ZipFile(path) as book:
+        root = ET.fromstring(book.read("xl/workbook.xml"))
+        links = ET.fromstring(book.read("xl/_rels/workbook.xml.rels"))
+        targets = {link.get("Id"): posixpath.normpath(
+            posixpath.join("xl", link.get("Target", ""))).lstrip("/")
+            for link in links if link.get("TargetMode") != "External"}
+        key = next((s.get(rid) for s in root.iter(ns + "sheet") if s.get("name") == sheet), None)
+        if key not in targets:
+            raise ValueError(f"엑셀에 {sheet} 시트가 없습니다.")
+        strings = []
+        if "xl/sharedStrings.xml" in book.namelist():
+            strings = [text(s) for s in ET.fromstring(book.read("xl/sharedStrings.xml"))]
+        rows = []
+        with book.open(targets[key]) as xml:
+            for _, row in ET.iterparse(xml, events=("end",)):
+                if row.tag != row_tag:
+                    continue
+                values = []
+                for cell in row.iterfind(cell_tag):
+                    addr = cell.get("r")
+                    col = number(addr.rstrip("0123456789")) if addr else len(values)
+                    kind = cell.get("t", "n")
+                    if kind == "inlineStr":
+                        inline = cell.find(inline_tag)
+                        value = text(inline) if inline is not None else None
+                    else:
+                        value = cell.findtext(value_tag)
+                        if value in ("", None) or kind == "e":
+                            continue
+                        if kind == "s":
+                            value = strings[int(value)]
+                        elif kind == "n":
+                            value = float(value)
+                        elif kind == "b":
+                            value = value == "1"
+                    if col >= len(values):
+                        values.extend([None] * (col + 1 - len(values)))
+                    values[col] = value
+                if values:
+                    rows.append(values)
+                row.clear()
+    width = max(map(len, rows), default=0)
+    for row in rows:
+        if len(row) < width:
+            row.extend([None] * (width - len(row)))
+    return pd.DataFrame(rows, dtype=object)
+
+
+def read_prices_sheet(path, sheet):
+    # 설치되어 있으면 빠른 엔진을 사용하고 패키지 로딩 실패 시 기본 리더로 전환한다.
+    try:
+        return pd.read_excel(path, engine="calamine", sheet_name=sheet, header=None)
+    except ImportError:
+        return read_xlsx_values(path, sheet)
+
+
 @st.cache_data(max_entries=8, show_spinner=False)
 def load_prices(path: str, sheet: str, file_version: tuple[int, int]):
     """파일 수정 시각과 크기도 캐시 키에 포함한다. 1행은 그룹, 2행은 열 이름."""
-    raw = pd.read_excel(path, engine="calamine", sheet_name=sheet, header=None)
+    raw = read_prices_sheet(path, sheet)
     if len(raw) < 3:
         raise ValueError(f"{sheet} 시트에 데이터 행이 없습니다.")
     titles = raw.iloc[1].dropna().astype(str).str.strip()
@@ -54,8 +133,9 @@ def load_prices(path: str, sheet: str, file_version: tuple[int, int]):
         raise ValueError(f"{sheet} 시트에 종가가 없는 행이 있습니다.")
     data = data.infer_objects().sort_values("날짜", ignore_index=True)
     # 문자와 숫자가 섞인 지표 열도 표에서 원래 값을 확인할 수 있도록 한다.
-    for col in data.select_dtypes(include="object"):
-        data[col] = data[col].astype("string")
+    for col, dtype in data.dtypes.items():
+        if pd.api.types.is_object_dtype(dtype) or pd.api.types.is_string_dtype(dtype):
+            data[col] = data[col].astype("string")
     return data, groups
 
 
@@ -69,7 +149,12 @@ def draw_chart(data, asset, period):
     shown["날짜"] = shown["날짜"].dt.strftime("%Y-%m-%d")
     rows = shown.to_json(orient="values", double_precision=8)
     page = CHART.replace("__OPTIONS__", json.dumps(opts, ensure_ascii=False).replace("<", r"\u003c"))
-    components.html(page.replace("__DATA__", rows.replace("<", r"\u003c")), height=602, scrolling=False)
+    html = page.replace("__DATA__", rows.replace("<", r"\u003c"))
+    if hasattr(st, "iframe"):
+        st.iframe(html, height=602)
+    else:
+        import streamlit.components.v1 as components
+        components.html(html, height=602, scrolling=False)
 
 
 @st.fragment
@@ -125,7 +210,7 @@ def main():
     .stMainBlockContainer div[data-testid="stVerticalBlock"] {gap:0.8rem}
     .st-key-marketbar {align-items:center!important}
     .st-key-marketbar button {font-weight:600; border-radius:8px}
-    .st-key-marketbar button[aria-pressed="true"],.st-key-marketbar button[data-testid*="Active"] {
+    .st-key-marketbar button[aria-checked="true"],.st-key-marketbar button[aria-pressed="true"],.st-key-marketbar button[data-testid*="Active"] {
         border-color:#00796d!important; color:white!important; background:#00796d!important}
     .st-key-marketbar button:hover {border-color:#008a7c!important}
     .brand {font-size:20px;font-weight:750;display:flex;gap:10px;align-items:center;
@@ -151,6 +236,9 @@ def main():
             data, groups = load_prices(str(path), SHEETS[period], (stat.st_mtime_ns, stat.st_size))
     except FileNotFoundError:
         st.error(f"앱과 같은 폴더에 {path.name} 파일을 넣어 주세요. 대소문자도 확인해 주세요.")
+        st.stop()
+    except (BadZipFile, ET.ParseError, KeyError, IndexError):
+        st.error(f"{path.name}의 엑셀 구조를 확인해 주세요. 저장소에 원본 .xlsx 파일을 올려 주세요.")
         st.stop()
     except (OSError, ValueError, ImportError) as exc:
         st.error(f"{path.name} 파일을 읽지 못했습니다. {exc}")
